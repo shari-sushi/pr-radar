@@ -855,6 +855,8 @@
     color: var(--ink); background: none; border: 0;
     text-decoration: underline; text-underline-offset: 2px;
   }
+  /* main 行きは本番に入る PR。ほかのブランチ名に紛れないよう赤の太字にする */
+  .pr .branch.main, .pr .branch.main:hover { color: var(--review); font-weight: 700; }
   .pr .branch.done, .pr .branch.done:hover { color: var(--ready); text-decoration: none; }
   .pr .branch.done::after { content: " — コピーしました"; }
   .pr .branch.fail, .pr .branch.fail:hover { color: var(--review); text-decoration: none; }
@@ -3206,7 +3208,7 @@ function branchHtml(pr) {
   const base = pr.base && pr.base.ref;
   if (!head && !base) return "";
   const btn = (ref) =>
-    '<button class="branch" type="button" data-branch="' + esc(ref) + '"' +
+    '<button class="branch' + (ref === "main" ? " main" : "") + '" type="button" data-branch="' + esc(ref) + '"' +
     ' title="' + esc(tr("ブランチ名をコピー")) + '">' + esc(ref) + "</button>";
   return '<span class="branches">' +
     (head ? btn(head) : "") +
