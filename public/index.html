@@ -1581,7 +1581,8 @@ const EN = {
     "Enter it again in Settings. It may be expired, or missing the <code>repo</code> scope.",
   "少し待ってから更新を押してください。": "Wait a moment and press refresh.",
   "GitHub API のレート制限に達しました": "Hit the GitHub API rate limit",
-  "{0} ごろに解除されます。それまでは更新しても読めません。": "It resets around {0}. Refreshing before then will not help.",
+  "{0} ごろに解除されます。それまで自動更新は止め、解除されたら1回読み直します。":
+    "It resets around {0}. Auto refresh is paused until then, and will reload once it resets.",
   "しばらく待ってから更新を押してください。": "Wait a while and press refresh.",
   "上限は同じ GitHub アカウントで叩くもの（gh コマンドなど）すべてで分け合っています。":
     "The limit is shared by everything using the same GitHub account (gh CLI, etc.).",
@@ -2215,8 +2216,19 @@ function paintAlert() {
 const clearAlert = () => { alertSay = null; $("alert").hidden = true; };
 
 /* ---------- github ---------- */
+/* fetch そのもの。通信できなかったとき（TypeError: Failed to fetch）にも
+   いつ起きたかを付けて投げ直す。レスポンスが来たときの時刻は ghError が付ける */
+async function ghFetch(url, opts) {
+  try { return await fetch(url, opts); }
+  catch (e) {
+    const err = new Error(e.message);
+    err.at = new Date();
+    throw err;
+  }
+}
+
 async function gh(path, token) {
-  const res = await fetch("https://api.github.com" + path, {
+  const res = await ghFetch("https://api.github.com" + path, {
     headers: {
       Authorization: "Bearer " + (token || cfg.token),
       Accept: "application/vnd.github+json",
@@ -2237,6 +2249,7 @@ async function ghError(res) {
   try { detail = (await res.json()).message || ""; } catch (e) { detail = ""; }
   const err = new Error("HTTP " + res.status + (detail ? " — " + detail : ""));
   err.status = res.status;
+  err.at = new Date();   // 受け取った時刻。あとから見たときに、いつの話か分かるように
   err.rateLimited = res.status === 429 ||
     (res.status === 403 && (res.headers.get("x-ratelimit-remaining") === "0" || /rate limit/i.test(detail)));
   if (err.rateLimited) {
@@ -2265,13 +2278,14 @@ function rateNumbers(r) {
 }
 
 const hhmm = (d) => String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+const hhmmss = (d) => hhmm(d) + ":" + String(d.getSeconds()).padStart(2, "0");
 
 /* 書き込み。gh() は GET のままにして分けておく —— 1つの関数にまとめると、
    読むつもりの呼び出しが引数ひとつで書き込みになる。
    失敗したときは GitHub が返す message まで拾う。「HTTP 422」だけでは
    何が引っかかったのか画面に出せない */
 async function ghSend(method, path, body) {
-  const res = await fetch("https://api.github.com" + path, {
+  const res = await ghFetch("https://api.github.com" + path, {
     method: method,
     headers: {
       Authorization: "Bearer " + cfg.token,
@@ -2302,7 +2316,7 @@ const Q_TO_READY = "mutation($id:ID!){markPullRequestReadyForReview(input:{pullR
 /* REST の PR 一覧にはコメント数が入っていない（単体 GET にしか無い）。
    PR ごとに叩くと N+1 になるので、数だけは GraphQL で全リポジトリぶんを1リクエストにまとめる。 */
 async function ghGraphQL(query, variables) {
-  const res = await fetch("https://api.github.com/graphql", {
+  const res = await ghFetch("https://api.github.com/graphql", {
     method: "POST",
     headers: {
       Authorization: "Bearer " + cfg.token,
@@ -2310,11 +2324,7 @@ async function ghGraphQL(query, variables) {
     },
     body: JSON.stringify({ query, variables })
   });
-  if (!res.ok) {
-    const err = new Error("HTTP " + res.status);
-    err.status = res.status;
-    throw err;
-  }
+  if (!res.ok) throw await ghError(res);
   // 一部のリポジトリだけ権限が無い場合、errors と一緒に残りの data も返ってくる
   return res.json();
 }
@@ -2794,7 +2804,7 @@ async function refresh() {
   const [results, counts] = await Promise.all([
     Promise.all(repos.map(async (r) => {
       try { return await gh("/repos/" + r + "/pulls?state=open&per_page=100&sort=updated&direction=desc"); }
-      catch (e) { failed.push(r + (e.status === 404 ? tr("（見つからない／権限なし）") : "（" + e.message + "）")); return []; }
+      catch (e) { failed.push(r + (e.status === 404 ? tr("（見つからない／権限なし）") : "（" + (e.at ? "[" + hhmmss(e.at) + "] " : "") + e.message + "）")); return []; }
     })),
     // 数が出ないだけで盤面は成り立つ。GraphQL が落ちても空で続ける
     fetchCounts(repos).catch(() => new Map())
@@ -2804,28 +2814,12 @@ async function refresh() {
   if (meRaw instanceof Error) {
     // リポジトリ側も同じ理由で失敗しているはずなので、原因が分かるこちらを出す。
     // GitHub が返した中身もそのまま添える —— 言い換えだけだと原因を取り違える
-    const e = meRaw;
-    // レート制限はユーザーを特定できた上で返る＝トークンは生きている。設定の欄は赤くしない
-    setTokenTrouble(!e.rateLimited);
-    setStatus(tr("停止中"));
-    showAlert(
-      e.status === 401 ? "トークンが無効です"
-        : e.rateLimited ? "GitHub API のレート制限に達しました"
-        : "GitHubに接続できませんでした",
-      () => {
-        const hint = e.status === 401
-          ? tr("設定から入れ直してください。期限切れか、スコープに <code>repo</code> が入っていない可能性があります。")
-          : e.rateLimited
-            ? (e.resetAt
-              ? tr("{0} ごろに解除されます。それまでは更新しても読めません。", hhmm(e.resetAt))
-              : tr("しばらく待ってから更新を押してください。"))
-              + rateNumbers(e.rate)
-              + tr("上限は同じ GitHub アカウントで叩くもの（gh コマンドなど）すべてで分け合っています。")
-            : tr("少し待ってから更新を押してください。");
-        return hint + "<br><code>" + esc(e.message) + "</code>";
-      });
+    holdForRateLimit(meRaw);
+    showGhError(meRaw);
     return;
   }
+
+  holdForRateLimit(null);
 
   // 自分のログインを覚えておくと、次回はトークンを叩く前から一覧に自分を出せる
   if (cfg.me !== meRaw) {
@@ -3578,9 +3572,75 @@ function runsToday(at) {
 /* いま自動更新が止まっているか。曜日と時間帯のどちらでも止まる */
 const autoPaused = (at) => !runsToday(at) || inQuietHours(at);
 
+/* レート制限の解除時刻（ms）。それまでは自動で叩かない —— 叩いても 403 が返るだけで、
+   同じアカウントの gh コマンドなどと分け合う上限を削りもする。
+   解除されたら、見ている画面なら1回だけ読み直す */
+let rateUntil = 0;
+let rateTimer = null;
+/* 再読み込みしても待つよう、帯に出す中身ごと保存する。開き直した瞬間に
+   また叩いて 403 をもらうのを避ける */
+const RATE_KEY = "pr-radar:rate-limit";
+function holdForRateLimit(e) {
+  clearTimeout(rateTimer);
+  rateUntil = e && e.rateLimited && e.resetAt ? e.resetAt.getTime() : 0;
+  try {
+    if (rateUntil) {
+      localStorage.setItem(RATE_KEY, JSON.stringify({
+        until: rateUntil, at: e.at ? e.at.getTime() : null,
+        status: e.status, message: e.message, rate: e.rate || null }));
+    } else {
+      localStorage.removeItem(RATE_KEY);
+    }
+  } catch (err) { /* 覚えられなくても、この画面の中では待つ */ }
+  if (!rateUntil) return;
+  rateTimer = setTimeout(() => {
+    rateUntil = 0;
+    if (!document.hidden) autoRefresh();
+  }, Math.max(0, rateUntil - Date.now()) + 5000);   // 時計のずれぶん少し遅らせる
+}
+
+/* 保存しておいたレート制限がまだ続いていれば、その Error を作り直して返す */
+function savedRateLimit() {
+  let r = null;
+  try { r = JSON.parse(localStorage.getItem(RATE_KEY) || "null"); } catch (e) { r = null; }
+  if (!r || !(r.until > Date.now())) return null;
+  const e = new Error(r.message || "");
+  e.status = r.status; e.rateLimited = true; e.rate = r.rate;
+  e.resetAt = new Date(r.until);
+  if (r.at) e.at = new Date(r.at);
+  return e;
+}
+
+/* /user が失敗したときの帯。GitHub が返した中身と受け取った時刻もそのまま添える ——
+   言い換えだけだと原因を取り違えるし、時刻が無いと古い帯か今の帯か分からない。
+   起動時に、保存しておいたレート制限から出し直すこともある */
+function showGhError(e) {
+  // レート制限はユーザーを特定できた上で返る＝トークンは生きている。設定の欄は赤くしない
+  setTokenTrouble(!e.rateLimited);
+  setStatus(tr("停止中"));
+  showAlert(
+    e.status === 401 ? "トークンが無効です"
+      : e.rateLimited ? "GitHub API のレート制限に達しました"
+      : "GitHubに接続できませんでした",
+    () => {
+      const hint = e.status === 401
+        ? tr("設定から入れ直してください。期限切れか、スコープに <code>repo</code> が入っていない可能性があります。")
+        : e.rateLimited
+          ? (e.resetAt
+            ? tr("{0} ごろに解除されます。それまで自動更新は止め、解除されたら1回読み直します。", hhmm(e.resetAt))
+            : tr("しばらく待ってから更新を押してください。"))
+            + rateNumbers(e.rate)
+            + tr("上限は同じ GitHub アカウントで叩くもの（gh コマンドなど）すべてで分け合っています。")
+          : tr("少し待ってから更新を押してください。");
+      const at = e.at ? "[" + hhmmss(e.at) + "] " : "";
+      return hint + "<br><code>" + esc(at + e.message) + "</code>";
+    });
+}
+
 /* 自動で呼ぶほうだけ止める。更新ボタンと r はいつでも効く */
 function autoRefresh() {
   if (autoPaused()) return;
+  if (Date.now() < rateUntil) return;
   // 選択中に描き直すと、選んでいる途中が消える。閉じたときに1回だけ走らせる
   if (selOn) { refreshPending = true; return; }
   refresh();
@@ -4699,7 +4759,12 @@ function hoverPrRows(chip, on) {
     renderBoard();
     setStatus(tr("前回の内容"));
   }
-  refresh();
-  if (activeTab === "closed") loadClosed(true);
+  // レート制限中に開き直したなら叩かずに待つ。更新ボタンを押せばいつでも読みに行く
+  const held = savedRateLimit();
+  if (held) { holdForRateLimit(held); showGhError(held); }
+  else {
+    refresh();
+    if (activeTab === "closed") loadClosed(true);
+  }
 })();
 </script>
