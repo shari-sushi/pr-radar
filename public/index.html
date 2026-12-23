@@ -1580,6 +1580,12 @@ const EN = {
   "設定から入れ直してください。期限切れか、スコープに <code>repo</code> が入っていない可能性があります。":
     "Enter it again in Settings. It may be expired, or missing the <code>repo</code> scope.",
   "少し待ってから更新を押してください。": "Wait a moment and press refresh.",
+  "GitHub API のレート制限に達しました": "Hit the GitHub API rate limit",
+  "{0} ごろに解除されます。それまでは更新しても読めません。": "It resets around {0}. Refreshing before then will not help.",
+  "しばらく待ってから更新を押してください。": "Wait a while and press refresh.",
+  "上限は同じ GitHub アカウントで叩くもの（gh コマンドなど）すべてで分け合っています。":
+    "The limit is shared by everything using the same GitHub account (gh CLI, etc.).",
+  "API のレート制限に達しています（{0}）": "API rate limit reached ({0})",
   "読めなかったリポジトリがあります": "Some repositories could not be read",
   "設定とトークンはこのブラウザに保存されます。トークンの送信先は":
     "Settings and the token are stored in this browser. The token is only ever sent to ",
@@ -2190,7 +2196,8 @@ const daysOld = (iso) => Math.floor((Date.now() - new Date(iso).getTime()) / 864
 /* 画面の上に出す帯。言葉を変えたときに出し直せるよう、訳す前のまま覚えておく。
    body は HTML がそのまま入る（<code> やリンクが入ることがある）。訳の要らない
    中身 —— 読めなかったリポジトリ名など —— は tr() を素通りする（キーが無ければ
-   そのまま返るので、通してよい） */
+   そのまま返るので、通してよい）。訳す文と訳さない中身が混ざるときは body を
+   関数で渡す —— 言葉を切り替えたときに、その場で組み立て直せる */
 let alertSay = null;
 function showAlert(title, body) {
   alertSay = { title: title, body: body };
@@ -2198,7 +2205,8 @@ function showAlert(title, body) {
 }
 function paintAlert() {
   if (!alertSay) return;
-  $("alert").innerHTML = "<b>" + esc(tr(alertSay.title)) + "</b>" + tr(alertSay.body);
+  const body = typeof alertSay.body === "function" ? alertSay.body() : tr(alertSay.body);
+  $("alert").innerHTML = "<b>" + esc(tr(alertSay.title)) + "</b>" + body;
   $("alert").hidden = false;
 }
 const clearAlert = () => { alertSay = null; $("alert").hidden = true; };
@@ -2214,13 +2222,31 @@ async function gh(path, token) {
   });
   const remaining = res.headers.get("x-ratelimit-remaining");
   if (remaining !== null) gh.remaining = remaining;
-  if (!res.ok) {
-    const err = new Error("HTTP " + res.status);
-    err.status = res.status;
-    throw err;
-  }
+  if (!res.ok) throw await ghError(res);
   return res.json();
 }
+
+/* 失敗したレスポンスを Error にする。「HTTP 403」だけだと、権限なのか
+   レート制限なのか画面から分からない。GitHub が返す message と、
+   レート制限なら解除時刻まで拾っておく */
+async function ghError(res) {
+  let detail = "";
+  try { detail = (await res.json()).message || ""; } catch (e) { detail = ""; }
+  const err = new Error("HTTP " + res.status + (detail ? " — " + detail : ""));
+  err.status = res.status;
+  err.rateLimited = res.status === 429 ||
+    (res.status === 403 && (res.headers.get("x-ratelimit-remaining") === "0" || /rate limit/i.test(detail)));
+  if (err.rateLimited) {
+    // 一次制限は reset（UNIX 秒）、二次制限は retry-after（秒）で来る
+    const reset = Number(res.headers.get("x-ratelimit-reset"));
+    const after = Number(res.headers.get("retry-after"));
+    if (after) err.resetAt = new Date(Date.now() + after * 1000);
+    else if (reset) err.resetAt = new Date(reset * 1000);
+  }
+  return err;
+}
+
+const hhmm = (d) => String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
 
 /* 書き込み。gh() は GET のままにして分けておく —— 1つの関数にまとめると、
    読むつもりの呼び出しが引数ひとつで書き込みになる。
@@ -2239,13 +2265,7 @@ async function ghSend(method, path, body) {
   });
   const remaining = res.headers.get("x-ratelimit-remaining");
   if (remaining !== null) gh.remaining = remaining;
-  if (!res.ok) {
-    let detail = "";
-    try { const j = await res.json(); detail = j.message || ""; } catch (e) { detail = ""; }
-    const err = new Error("HTTP " + res.status + (detail ? " — " + detail : ""));
-    err.status = res.status;
-    throw err;
-  }
+  if (!res.ok) throw await ghError(res);
   return res.status === 204 ? null : res.json().catch(() => null);
 }
 
@@ -2764,13 +2784,27 @@ async function refresh() {
 
   const meRaw = await mePromise;
   if (meRaw instanceof Error) {
-    // リポジトリ側も同じ理由で失敗しているはずなので、原因が分かるこちらを出す
-    setTokenTrouble(true);
+    // リポジトリ側も同じ理由で失敗しているはずなので、原因が分かるこちらを出す。
+    // GitHub が返した中身もそのまま添える —— 言い換えだけだと原因を取り違える
+    const e = meRaw;
+    // レート制限はユーザーを特定できた上で返る＝トークンは生きている。設定の欄は赤くしない
+    setTokenTrouble(!e.rateLimited);
     setStatus(tr("停止中"));
-    showAlert(meRaw.status === 401 ? "トークンが無効です" : "GitHubに接続できませんでした",
-      meRaw.status === 401
-        ? "設定から入れ直してください。期限切れか、スコープに <code>repo</code> が入っていない可能性があります。"
-        : "少し待ってから更新を押してください。");
+    showAlert(
+      e.status === 401 ? "トークンが無効です"
+        : e.rateLimited ? "GitHub API のレート制限に達しました"
+        : "GitHubに接続できませんでした",
+      () => {
+        const hint = e.status === 401
+          ? tr("設定から入れ直してください。期限切れか、スコープに <code>repo</code> が入っていない可能性があります。")
+          : e.rateLimited
+            ? (e.resetAt
+              ? tr("{0} ごろに解除されます。それまでは更新しても読めません。", hhmm(e.resetAt))
+              : tr("しばらく待ってから更新を押してください。"))
+              + tr("上限は同じ GitHub アカウントで叩くもの（gh コマンドなど）すべてで分け合っています。")
+            : tr("少し待ってから更新を押してください。");
+        return hint + "<br><code>" + esc(e.message) + "</code>";
+      });
     return;
   }
 
@@ -4548,6 +4582,7 @@ $("test").onclick = async () => {
       tokenNg = true;
       row("ng", "×", r + " — " + (
         e.status === 404 ? tr("見つかりません。リポジトリ名か、トークンの対象リポジトリに入っているか確認してください。") :
+        e.rateLimited ? tr("API のレート制限に達しています（{0}）", e.message) :
         e.status === 403 ? tr("権限が足りません。Pull requests: Read か、SSOの認可を確認してください。") :
         e.message));
     }
